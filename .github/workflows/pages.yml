@@ -27,12 +27,17 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
       - name: Prepare Site Artifacts
         run: |
-          mkdir -p _site
-          cp examples/web/index.html _site/index.html
-          mkdir -p _site/game
-          cp examples/game/index.html _site/game/index.html
+          npm ci
+          npm install --no-save --package-lock=false --ignore-scripts playwright@1.65.0
+          npx --no-install playwright install --with-deps chromium
+          npm run verify
 
       - name: Upload Artifact
         uses: actions/upload-pages-artifact@v3

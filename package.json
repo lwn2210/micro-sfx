@@ -7,7 +7,10 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "test": "node tests/test.js"
+    "test": "node tests/test.js && node --test tests/*.test.mjs",
+    "build:studio": "node scripts/build-studio.mjs",
+    "test:browser": "node tests/workbench-browser.cjs",
+    "verify": "npm run build && npm test && npm run build:studio && npm run test:browser"
   },
   "keywords": [
     "audio",

@@ -6,7 +6,15 @@ import { generatePCM } from './synth.js';
  * Works seamlessly in both Node.js (Buffer/Uint8Array) and Browser (Blob / Uint8Array).
  */
 export function encodeWAV(samples: Int16Array, sampleRate = 44100): Uint8Array {
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 0x7fffffff) {
+    throw new RangeError('sampleRate must be a positive integer fitting the PCM16 WAV byte rate.');
+  }
+  // Raw PCM export is public too: enforce the same budget as synthesis before copying.
+  const totalSamples = samples.length;
+  if (!Number.isSafeInteger(totalSamples) || totalSamples < 0 || totalSamples > 1_000_000) {
+    throw new RangeError('Sound render must fit within 1,000,000 samples.');
+  }
+  const buffer = new ArrayBuffer(44 + totalSamples * 2);
   const view = new DataView(buffer);
 
   const writeString = (offset: number, str: string) => {
@@ -17,7 +25,7 @@ export function encodeWAV(samples: Int16Array, sampleRate = 44100): Uint8Array {
 
   // 1. RIFF chunk descriptor
   writeString(0, 'RIFF');
-  view.setUint32(4, 36 + samples.length * 2, true); // ChunkSize
+  view.setUint32(4, 36 + totalSamples * 2, true); // ChunkSize
   writeString(8, 'WAVE');
 
   // 2. "fmt " sub-chunk
@@ -32,11 +40,11 @@ export function encodeWAV(samples: Int16Array, sampleRate = 44100): Uint8Array {
 
   // 3. "data" sub-chunk
   writeString(36, 'data');
-  view.setUint32(40, samples.length * 2, true); // Subchunk2Size
+  view.setUint32(40, totalSamples * 2, true); // Subchunk2Size
 
   // Write PCM audio samples
   let offset = 44;
-  for (let i = 0; i < samples.length; i++, offset += 2) {
+  for (let i = 0; i < totalSamples; i++, offset += 2) {
     view.setInt16(offset, samples[i], true);
   }
 

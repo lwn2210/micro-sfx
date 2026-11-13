@@ -21,78 +21,19 @@ export function getAudioContext(): AudioContext {
  */
 export function playWebAudio(spec: SoundSpec, options: PlayOptions = {}): void {
   const ctx = getAudioContext();
-  const t = ctx.currentTime;
-
-  const baseVolume = (spec.volume ?? 0.25) * (options.volume ?? 1.0);
-  const baseFreq = spec.frequency * (options.pitch ?? 1.0);
-  const detune = options.detune ?? 0;
-
-  const attack = spec.attack ?? 0.005;
-  const decay = spec.decay ?? 0.15;
-  const sustain = spec.sustain ?? 0.0;
-  const release = spec.release ?? 0.05;
-  const duration = attack + decay + release;
-
-  const gain = ctx.createGain();
-  gain.connect(ctx.destination);
-
-  // ADSR volume envelope
-  gain.gain.setValueAtTime(0.0001, t);
-  gain.gain.linearRampToValueAtTime(baseVolume, t + attack);
-  if (sustain > 0) {
-    gain.gain.linearRampToValueAtTime(baseVolume * sustain, t + attack + decay);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + duration);
-  } else {
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + duration);
-  }
-
-  if (spec.waveform === 'noise') {
-    // Generate white noise buffer
-    const bufferSize = Math.floor(ctx.sampleRate * duration);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
-
-    const noiseSource = ctx.createBufferSource();
-    noiseSource.buffer = buffer;
-
-    // Filter for noise (low-pass)
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    const cutoff = spec.noiseFilterCutoff ?? baseFreq;
-    filter.frequency.setValueAtTime(cutoff, t);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(20, cutoff * 0.1), t + duration);
-
-    noiseSource.connect(filter);
-    filter.connect(gain);
-
-    noiseSource.start(t);
-    noiseSource.stop(t + duration);
-  } else {
-    // Standard oscillator
-    const osc = ctx.createOscillator();
-    osc.type = spec.waveform;
-    osc.frequency.setValueAtTime(baseFreq, t);
-    if (detune !== 0) osc.detune.setValueAtTime(detune, t);
-
-    // Frequency slide
-    if (spec.frequencyEnd) {
-      const endFreq = spec.frequencyEnd * (options.pitch ?? 1.0);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(10, endFreq), t + duration);
-    }
-
-    // Two-tone jump (e.g. coin / chirp)
-    if (spec.frequencyJump) {
-      const jumpFreq = spec.frequencyJump.to * (options.pitch ?? 1.0);
-      osc.frequency.setValueAtTime(jumpFreq, t + spec.frequencyJump.time);
-    }
-
-    osc.connect(gain);
-    osc.start(t);
-    osc.stop(t + duration);
-  }
+  // Render at the WAV default rate, even when the audio device uses another rate.
+  // WebAudio resamples this buffer; pitch/envelope/noise use exactly the export path.
+  const sampleRate = 44100;
+  const pcm = generatePCM(spec, options, sampleRate);
+  if (pcm.length === 0) return;
+  const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] / 32768;
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  source.onended = () => source.disconnect();
+  source.start(ctx.currentTime);
 }
 
 /**
@@ -100,33 +41,53 @@ export function playWebAudio(spec: SoundSpec, options: PlayOptions = {}): void {
  */
 export function generatePCM(spec: SoundSpec, options: PlayOptions = {}, sampleRate = 44100): Int16Array {
   const baseVolume = (spec.volume ?? 0.25) * (options.volume ?? 1.0);
-  const baseFreq = spec.frequency * (options.pitch ?? 1.0);
+  const pitch = (options.pitch ?? 1.0) * Math.pow(2, (options.detune ?? 0) / 1200);
+  const baseFreq = spec.frequency * pitch;
   const attack = spec.attack ?? 0.005;
   const decay = spec.decay ?? 0.15;
   const release = spec.release ?? 0.05;
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 0x7fffffff) {
+    throw new RangeError('sampleRate must be a positive integer fitting the PCM16 WAV byte rate.');
+  }
+  for (const [name, value] of Object.entries({ attack, decay, release })) {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new RangeError(`${name} must be a finite non-negative duration.`);
+    }
+  }
   const duration = attack + decay + release;
 
   const totalSamples = Math.floor(sampleRate * duration);
+  // Practical per-render SFX budget: <= 2 MB PCM16 (about 22.7 s at 44.1 kHz).
+  // Also bounds synchronous synthesis work and the subsequent WAV/WebAudio copies.
+  if (!Number.isSafeInteger(totalSamples) || totalSamples < 0 || totalSamples > 1_000_000) {
+    throw new RangeError('Sound render must fit within 1,000,000 samples.');
+  }
   const buffer = new Int16Array(totalSamples);
 
   let currentFreq = baseFreq;
   let phase = 0;
+  let filteredNoise = 0;
 
   for (let i = 0; i < totalSamples; i++) {
     const t = i / sampleRate;
 
     // Pitch handling
     if (spec.frequencyJump && t >= spec.frequencyJump.time) {
-      currentFreq = spec.frequencyJump.to * (options.pitch ?? 1.0);
+      currentFreq = spec.frequencyJump.to * pitch;
     } else if (spec.frequencyEnd) {
       const progress = t / duration;
-      currentFreq = baseFreq + (spec.frequencyEnd * (options.pitch ?? 1.0) - baseFreq) * progress;
+      currentFreq = baseFreq + (spec.frequencyEnd * pitch - baseFreq) * progress;
     }
 
     // Envelope
     let env = 0;
     if (t < attack) {
       env = t / attack;
+    } else if ((spec.sustain ?? 0) > 0) {
+      const sustain = spec.sustain!;
+      env = t < attack + decay
+        ? 1 - (1 - sustain) * (t - attack) / decay
+        : Math.max(0, sustain * (1 - (t - attack - decay) / release));
     } else {
       env = Math.max(0, 1.0 - (t - attack) / (decay + release));
     }
@@ -148,9 +109,14 @@ export function generatePCM(spec: SoundSpec, options: PlayOptions = {}, sampleRa
       case 'triangle':
         sample = 2 * Math.abs(2 * (phase / (2 * Math.PI) - Math.floor(phase / (2 * Math.PI) + 0.5))) - 1;
         break;
-      case 'noise':
-        sample = Math.random() * 2 - 1;
+      case 'noise': {
+        // Shared one-pole low-pass, exponentially sweeping to 10% cutoff.
+        const cutoff = Math.min(sampleRate / 2, Math.max(20, (spec.noiseFilterCutoff ?? baseFreq) * Math.pow(0.1, t / duration)));
+        const alpha = 1 - Math.exp(-2 * Math.PI * cutoff / sampleRate);
+        filteredNoise += alpha * (Math.random() * 2 - 1 - filteredNoise);
+        sample = filteredNoise;
         break;
+      }
     }
 
     buffer[i] = Math.floor(sample * env * baseVolume * 32767);
