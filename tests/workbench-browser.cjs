@@ -84,15 +84,122 @@ const { once } = require('node:events');
             results.push({ button, rejected, action: 'current', expected, actual: status.textContent, payloadMatches: true });
           }
         }
+        // A newer clipboard operation remains pending when the obsolete one settles.
+        for (const button of ['share', 'copy']) {
+          for (const rejected of [false, true]) {
+            click('reset');
+            click(button);
+            const obsolete = pending.shift();
+            const input = document.querySelector('[name="frequency"]');
+            input.value = '654.5';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            click(button);
+            const latest = pending.shift();
+            const expected = status.textContent;
+            await settle(obsolete, rejected);
+            results.push({ button, rejected, action: 'newer-pending', expected, actual: status.textContent,
+              payloadMatches: obsolete.text !== latest.text });
+            await settle(latest, rejected);
+            const latestExpected = button === 'share'
+              ? (rejected ? 'Copy the patch link from your address bar.' : 'Share link copied.')
+              : (rejected ? 'Clipboard unavailable. Select and copy the code above.' : 'Code copied.');
+            results.push({ button, rejected, action: 'latest-completion', expected: latestExpected,
+              actual: status.textContent, payloadMatches: true });
+          }
+        }
         return results;
       });
-      assert.equal(results.length, 36);
+      assert.equal(results.length, 44);
       for (const result of results) {
         assert.equal(result.payloadMatches, true, `${result.button} copies the requested snapshot`);
         assert.equal(result.actual, result.expected, `clipboard result must respect latest state: ${JSON.stringify(result)}`);
       }
       await clipboardPage.close();
-      console.log(JSON.stringify({ deferredClipboardCases: results.length, staleCases: 32, currentCases: 4 }));
+      console.log(JSON.stringify({ deferredClipboardCases: results.length,
+        staleCases: results.filter(result => !['current', 'latest-completion'].includes(result.action)).length,
+        currentCases: results.filter(result => ['current', 'latest-completion'].includes(result.action)).length }));
+    }
+    // Fresh module contexts isolate each public playback entrypoint's AudioContext.
+    for (const playback of ['playWebAudio', 'sfx.play']) {
+      const numericPage = await browser.newPage();
+      numericPage.on('pageerror', error => errors.push(error.message));
+      try {
+        await numericPage.goto(`${origin}/workbench.html`);
+        const result = await numericPage.evaluate(async playback => {
+          const api = await import('./engine/index.js');
+          const { sfx } = api;
+          const spec = { waveform: 'square', frequency: 0.01, attack: 0.3, decay: 0.9, release: 0.1,
+            sustain: Number.MAX_VALUE, volume: 1e-309 };
+          const expected = 5890, index = 52920;
+          const readWav = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt16(44 + index * 2, true);
+          const readURI = uri => readWav(Uint8Array.from(atob(uri.split(',')[1]), char => char.charCodeAt(0)));
+          const samples = {
+            generatePCM: api.generatePCM(spec)[index], 'sfx.generatePCM': sfx.generatePCM(spec)[index],
+            encodeWAV: readWav(api.encodeWAV(api.generatePCM(spec))), 'sfx.encodeWAV': readWav(sfx.encodeWAV(spec)),
+            createWAVBlob: readWav(new Uint8Array(await api.createWAVBlob(spec).arrayBuffer())),
+            'sfx.createWAVBlob': readWav(new Uint8Array(await sfx.createWAVBlob(spec).arrayBuffer())),
+            toDataURI: readURI(api.toDataURI(spec)), 'sfx.toDataURI': readURI(sfx.toDataURI(spec))
+          };
+          let context;
+          window.AudioContext = class extends OfflineAudioContext {
+            constructor() { super(1, 57330, 44100); context = this; }
+            resume() { return Promise.resolve(); }
+          };
+          (playback === 'sfx.play' ? sfx.play : api.playWebAudio)(spec);
+          samples[playback] = (await context.startRendering()).getChannelData(0)[index] * 32768;
+          return { samples, expected };
+        }, playback);
+        for (const [name, sample] of Object.entries(result.samples)) {
+          assert.equal(sample, result.expected, `${name} finite extreme release boundary`);
+        }
+        console.log(JSON.stringify({ finiteReleaseBoundary: result, playback }));
+      } finally { await numericPage.close(); }
+    }
+    for (const playback of ['playWebAudio', 'sfx.play']) {
+      const numericPage = await browser.newPage();
+      numericPage.on('pageerror', error => errors.push(error.message));
+      try {
+        await numericPage.goto(`${origin}/workbench.html`);
+        const result = await numericPage.evaluate(async playback => {
+          const api = await import('./engine/index.js');
+          const { sfx } = api;
+          const spec = { waveform: 'sine', frequency: 1, frequencyEnd: 0, attack: 0, decay: 0, release: 1, volume: 0.25 };
+          const rate = 44100;
+          let phase = 0;
+          const expected = Int16Array.from({ length: rate }, (_, i) => {
+            const t = i / rate;
+            phase += 2 * Math.PI * (1 - t) / rate;
+            return Math.floor(Math.sin(phase) * (1 - t) * 0.25 * 32767);
+          });
+          const readWav = bytes => {
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            return Int16Array.from({ length: (bytes.byteLength - 44) / 2 }, (_, i) => view.getInt16(44 + i * 2, true));
+          };
+          const readURI = uri => readWav(Uint8Array.from(atob(uri.split(',')[1]), char => char.charCodeAt(0)));
+          const outputs = {
+            generatePCM: api.generatePCM(spec), 'sfx.generatePCM': sfx.generatePCM(spec),
+            encodeWAV: readWav(api.encodeWAV(api.generatePCM(spec))), 'sfx.encodeWAV': readWav(sfx.encodeWAV(spec)),
+            createWAVBlob: readWav(new Uint8Array(await api.createWAVBlob(spec).arrayBuffer())),
+            'sfx.createWAVBlob': readWav(new Uint8Array(await sfx.createWAVBlob(spec).arrayBuffer())),
+            toDataURI: readURI(api.toDataURI(spec)), 'sfx.toDataURI': readURI(sfx.toDataURI(spec))
+          };
+          let context;
+          window.AudioContext = class extends OfflineAudioContext {
+            constructor() { super(1, rate, rate); context = this; }
+            resume() { return Promise.resolve(); }
+          };
+          (playback === 'sfx.play' ? sfx.play : api.playWebAudio)(spec);
+          outputs[playback] = (await context.startRendering()).getChannelData(0).map(value => value * 32768);
+          const comparisons = Object.entries(outputs).map(([name, samples]) => ({ name, length: samples.length,
+            mismatches: samples.reduce((count, value, i) => count + (value !== expected[i] ? 1 : 0), 0) }));
+          return { comparisons, expectedLength: expected.length };
+        }, playback);
+        for (const comparison of result.comparisons) {
+          assert.equal(comparison.length, result.expectedLength, `${comparison.name} zero-end sweep length`);
+          assert.equal(comparison.mismatches, 0, `${comparison.name} honors frequencyEnd zero`);
+        }
+        console.log(JSON.stringify({ zeroEndSweep: result, playback }));
+      } finally { await numericPage.close(); }
     }
     await page.goto(`${origin}/workbench.html#frequency=440.5&frequencyEnd=110.25&release=0.333&volume=0.37`);
     await page.getByRole('heading', { name: 'Sound Workbench', exact: true }).waitFor();
@@ -137,6 +244,27 @@ const { once } = require('node:events');
       name: input.name, value: input.value, stepMismatch: input.validity.stepMismatch
     })));
     assert.deepEqual(invalid, [], 'In-range shared decimal patches must remain editable/playable');
+    const apiValidation = await page.evaluate(async () => {
+      const { sfx } = await import('./engine/index.js');
+      const spec = { waveform: 'sine', frequency: 440, attack: 0, decay: 0, release: 0.01 };
+      let rejected = 0;
+      for (const render of [sfx.generatePCM, sfx.encodeWAV, sfx.createWAVBlob, sfx.toDataURI, sfx.play]) {
+        for (const [patch, options] of [
+          [{ ...spec, frequency: NaN }, {}], [{ ...spec, volume: Infinity }, {}],
+          [{ ...spec, release: -1 }, {}], [{ ...spec, release: 1e100 }, {}],
+          [spec, { detune: Number.MAX_VALUE }], [spec, { pitch: Infinity }]
+        ]) {
+          try { render(patch, options); throw new Error('invalid public render accepted'); }
+          catch (error) { if (!(error instanceof RangeError)) throw error; rejected++; }
+        }
+      }
+      const empty = { ...spec, release: 0 };
+      if (sfx.generatePCM(empty).length !== 0 || sfx.encodeWAV(empty).length !== 44) throw new Error('empty render mismatch');
+      sfx.play(empty);
+      return { rejected, emptyRender: true };
+    });
+    assert.deepEqual(apiValidation, { rejected: 30, emptyRender: true });
+    console.log(JSON.stringify({ browserPublicApiValidation: apiValidation }));
     const synthesis = await page.evaluate(async () => {
       const { sfx } = await import('./engine/index.js');
       const NativeContext = window.AudioContext;

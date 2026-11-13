@@ -62,6 +62,27 @@ export function generatePCM(spec: SoundSpec, options: PlayOptions = {}, sampleRa
   if (!Number.isSafeInteger(totalSamples) || totalSamples < 0 || totalSamples > 1_000_000) {
     throw new RangeError('Sound render must fit within 1,000,000 samples.');
   }
+  // Validate even inactive fields: NaN/Infinity must not silently become PCM silence.
+  const inputs = {
+    frequency: spec.frequency, frequencyEnd: spec.frequencyEnd ?? spec.frequency,
+    sustain: spec.sustain ?? 0, volume: spec.volume ?? 0.25,
+    noiseFilterCutoff: spec.noiseFilterCutoff ?? baseFreq,
+    jumpTime: spec.frequencyJump?.time ?? 0, jumpFrequency: spec.frequencyJump?.to ?? spec.frequency,
+    optionVolume: options.volume ?? 1, optionPitch: options.pitch ?? 1, detune: options.detune ?? 0
+  };
+  for (const [name, value] of Object.entries(inputs)) {
+    if (!Number.isFinite(value)) throw new RangeError(`${name} must be finite.`);
+  }
+  const endFreq = inputs.frequencyEnd * pitch;
+  const jumpFreq = inputs.jumpFrequency * pitch;
+  const maxFreq = Math.max(Math.abs(baseFreq), Math.abs(endFreq), Math.abs(jumpFreq));
+  // Bound intermediate arithmetic, not just the inputs (including accumulated phase).
+  const derived = [baseVolume, pitch, baseFreq, endFreq, jumpFreq, endFreq - baseFreq,
+    2 * Math.PI * maxFreq * Math.max(1, totalSamples),
+    baseVolume * 32767 * Math.max(1, Math.abs(inputs.sustain))];
+  if (!derived.every(Number.isFinite)) {
+    throw new RangeError('Sound render arithmetic must remain finite.');
+  }
   const buffer = new Int16Array(totalSamples);
 
   let currentFreq = baseFreq;
@@ -74,7 +95,7 @@ export function generatePCM(spec: SoundSpec, options: PlayOptions = {}, sampleRa
     // Pitch handling
     if (spec.frequencyJump && t >= spec.frequencyJump.time) {
       currentFreq = spec.frequencyJump.to * pitch;
-    } else if (spec.frequencyEnd) {
+    } else if (spec.frequencyEnd != null) {
       const progress = t / duration;
       currentFreq = baseFreq + (spec.frequencyEnd * pitch - baseFreq) * progress;
     }
@@ -86,8 +107,8 @@ export function generatePCM(spec: SoundSpec, options: PlayOptions = {}, sampleRa
     } else if ((spec.sustain ?? 0) > 0) {
       const sustain = spec.sustain!;
       env = t < attack + decay
-        ? 1 - (1 - sustain) * (t - attack) / decay
-        : Math.max(0, sustain * (1 - (t - attack - decay) / release));
+        ? 1 - (1 - sustain) * ((t - attack) / decay)
+        : sustain * Math.max(0, Math.min(1, 1 - (t - attack - decay) / release));
     } else {
       env = Math.max(0, 1.0 - (t - attack) / (decay + release));
     }
