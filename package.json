@@ -6,8 +6,8 @@
   "module": "dist/index.mjs",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build": "tsc",
-    "test": "node tests/test.js"
+    "build": "tsc && tsc -p tsconfig.esm.json",
+    "test": "node tests/test.js && node tests/browser-esm.test.cjs"
   },
   "keywords": [
     "audio",
