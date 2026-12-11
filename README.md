@@ -37,7 +37,7 @@ Mobile browsers (iOS Safari, Android Chrome) require a user gesture (tap/click) 
 #### A. Direct Script Tag (Zero Bundler / CDN)
 ```html
 <script type="module">
-  import { sfx } from 'https://cdn.jsdelivr.net/gh/lwn2210/micro-sfx@main/dist/index.js';
+  import { sfx } from 'https://cdn.jsdelivr.net/gh/lwn2210/micro-sfx@main/dist/esm/index.js';
 
   // Play retro arcade sounds
   document.getElementById('jumpBtn').addEventListener('click', () => sfx.jump());
